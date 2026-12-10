@@ -13,6 +13,7 @@
  */
 
 import { supabase } from "./supabase";
+import { isValidLatLng, type LatLng } from "./geo";
 import { isRoomlessType } from "../../shared/appBulkSync";
 import type { CurrencyCode, OperationType, PropertyStatus, PropertyType } from "@/types/db";
 import type { NewPropertyInput } from "@/data/store";
@@ -189,9 +190,6 @@ function buildAppPayload(input: NewPropertyInput, ctx: AppPropertyContext, photo
     type: TYPE_TO_APP[input.type],
     operation_type: OPERATION_TO_APP[input.operation],
     rooms: roomsOf(input),
-    // lat/lng NO se mandan todavía: pendiente de decidir con Lucas. La app
-    // oculta la ubicación exacta hasta el match (ver AGENCY_PROPERTY_COLUMNS)
-    // y no está definido cómo debería tratar el pin que carga la agencia.
     amenities: input.features,
     price_usd_month: isRent ? input.price : null,
     price_usd_sale: isRent ? null : input.price,
@@ -200,13 +198,50 @@ function buildAppPayload(input: NewPropertyInput, ctx: AppPropertyContext, photo
 }
 
 /** Inserta o actualiza la fila de `properties`. Devuelve su id real (uuid). */
+/**
+ * Sin pin cargado en el CRM, el servidor geocodifica la dirección (o el centro
+ * del barrio). Nunca frena la sincronización: si falla, la fila va sin
+ * coordenadas y, en una actualización, conserva las que ya tenía.
+ */
+async function geocodeForApp(input: NewPropertyInput): Promise<LatLng | null> {
+  if (!input.locality) return null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return null;
+    const r = await fetch("/api/crm/geocode", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        street: input.street || null,
+        street_number: input.street_number || null,
+        locality: input.locality,
+        province: input.province || null,
+      }),
+    });
+    if (!r.ok) return null;
+    const j = (await r.json()) as { lat?: unknown; lng?: unknown };
+    return typeof j.lat === "number" && typeof j.lng === "number" && isValidLatLng(j.lat, j.lng) ? { lat: j.lat, lng: j.lng } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** El pin del CRM si lo tiene; si no, la dirección geocodificada. La app ofusca el punto hasta el match. */
+async function coordsForApp(input: NewPropertyInput): Promise<LatLng | null> {
+  const { lat, lng } = input;
+  if (typeof lat === "number" && typeof lng === "number" && isValidLatLng(lat, lng)) return { lat, lng };
+  return geocodeForApp(input);
+}
+
 export async function upsertAppProperty(
   input: NewPropertyInput,
   ctx: AppPropertyContext,
   photoUrls: string[],
   existingAppId: string | null,
 ): Promise<string> {
-  const payload = buildAppPayload(input, ctx, photoUrls);
+  const coords = await coordsForApp(input);
+  const payload = { ...buildAppPayload(input, ctx, photoUrls), ...(coords ?? {}) };
 
   if (existingAppId) {
     const { error } = await supabase.from("properties").update(payload).eq("id", existingAppId);
